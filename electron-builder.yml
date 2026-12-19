@@ -1,0 +1,37 @@
+# electron-builder 配置
+# 产品名、appId 集中在 src/shared/product.ts，改名只改那一处；
+# 这里的 productName / appId 要和那边保持一致。
+appId: app.videomaker.desktop
+productName: 视频生成器
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+# Playwright 的 CLI（装浏览器用）要能从 asar 里被 node 执行，解包出来。
+# 注意：浏览器本身不打包进安装包，首次使用时按需下载到用户本机。
+asarUnpack:
+  - '**/node_modules/playwright*/**'
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  # 不签名：第一版先不做。没签名的安装包 Windows 会弹 SmartScreen 警告，
+  # 用户点“更多信息 → 仍要运行”即可。以后要签名，在这里加 certificateFile / certificatePassword，
+  # 并把证书文件放在 CI 的 secret 里。
+
+mac:
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+  # 不签名、不公证：第一版先不做。没签名的 dmg 打开时会弹 Gatekeeper 提示，
+  # 用户右键 → 打开即可。以后要签名：开 Apple Developer 账号（99 美元/年），
+  # 在 CI 里配 APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID，
+  # 并在下面加 identity 配置；公证用 electron-builder 的 notarize 选项。
+
+# 自动更新走 GitHub Releases。仓库地址是占位，等仓库建好后把 owner 改成你的 GitHub 用户名。
+publish:
+  provider: github
+  owner: liweicongcn-bit
+  repo: desktop-video-app
