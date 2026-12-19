@@ -1,0 +1,47 @@
+# 打包发布：推一个 v* 标签后，在 CI 上自动打出三个安装包。
+#
+# 为什么走 CI：这台开发机是 Linux，打不了 Mac 包，打 Windows 包也要 Wine；
+# 真正的三个安装包（Windows x64、Mac arm64、Mac x64）都在 GitHub Actions 上出。
+# 发布后 electron-updater 会从这个 Release 里取更新（需要 electron-builder
+# 生成的 latest.yml 一起上传，--publish always 会自动处理）。
+
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # 打 Mac 两个架构的 dmg，并直接发布到 GitHub Release。
+      # GH_TOKEN 由 Actions 自动提供。
+      - run: npx electron-builder --mac --publish always
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx electron-builder --win --publish always
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
