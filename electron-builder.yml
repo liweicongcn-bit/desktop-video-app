@@ -3,6 +3,9 @@
 # 这里的 productName / appId 要和那边保持一致。
 appId: app.videomaker.desktop
 productName: 视频生成器
+# 安装包文件名带上架构：不加的话 arm64 和 x64 两个 dmg 同名，
+# 后打出来的会把先打出来的覆盖掉，Release 上只剩一个——v0.1.1 就是这么丢了 arm64 包。
+artifactName: ${name}-${version}-${arch}.${ext}
 directories:
   output: release
 files:

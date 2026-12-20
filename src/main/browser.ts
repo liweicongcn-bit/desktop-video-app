@@ -7,21 +7,56 @@ import { chromium } from 'playwright'
 import type { BrowserStatus } from '../shared/types'
 
 /**
- * 浏览器（Playwright Chromium）管理。
+ * 浏览器管理。
  *
- * 安装包不内置浏览器，省体积。首次使用时在这里按需下载到用户本机
- *（默认位置 ~/.cache/ms-playwright，和开发时 npx playwright install 装的位置一致）。
+ * 安装包不内置浏览器，省体积。优先用 Playwright 自带的 Chromium，
+ * 没有就用本机已经装好的 Google Chrome（2026-12-20 发现：Playwright 1.55
+ * 自带的 Chromium 不支持 macOS 12，用户那台 macOS 12.7.6 的 Mac 下载失败；
+ * 改成先找系统 Chrome，找不到才下载）。
+ * 两个都没有时才下载到用户本机（默认位置 ~/.cache/ms-playwright，
+ * 和开发时 npx playwright install 装的位置一致）。
  * 下载过程有进度回调，界面上会显示，不要静默失败。
  */
 
-/** 已装好的浏览器可执行文件路径；没装返回 null。 */
+/** 本机已装的 Google Chrome 可执行文件路径；没装返回 null。 */
+export function findSystemChromeExecutable(): string | null {
+  const candidates: string[] = []
+  if (process.platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+  } else if (process.platform === 'win32') {
+    const programFiles = process.env['ProgramFiles'] ?? 'C:\\Program Files'
+    const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'
+    const localAppData = process.env['LocalAppData'] ?? ''
+    for (const base of [programFiles, programFilesX86, localAppData]) {
+      if (base) candidates.push(path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+    }
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/opt/google/chrome/chrome'
+    )
+  }
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return c
+    } catch {
+      // 继续找下一个
+    }
+  }
+  return null
+}
+
+/** 能用的浏览器可执行文件路径；没有返回 null。
+ * 先找 Playwright 自带的 Chromium，没有再找本机装好的 Google Chrome。 */
 export function installedExecutablePath(): string | null {
   try {
     const exe = chromium.executablePath()
-    return fs.existsSync(exe) ? exe : null
+    if (fs.existsSync(exe)) return exe
   } catch {
-    return null
+    // 继续找系统 Chrome
   }
+  return findSystemChromeExecutable()
 }
 
 export async function getBrowserStatus(): Promise<BrowserStatus> {
@@ -76,7 +111,7 @@ export function installChromium(onProgress: (pct: number) => void): Promise<void
       } else {
         reject(
           new Error(
-            `浏览器下载失败（退出码 ${String(code)}）。最后输出：${lastLines.slice(-5).join(' | ') || '无输出'}`
+            `浏览器下载失败（退出码 ${String(code)}）。最后输出：${lastLines.slice(-5).join(' | ') || '无输出'}。如果你的系统比较旧（比如 macOS 12），Playwright 自带的浏览器可能装不上，装一个 Google Chrome 再点重试就行。`
           )
         )
       }
@@ -84,7 +119,7 @@ export function installChromium(onProgress: (pct: number) => void): Promise<void
   })
 }
 
-/** 确保浏览器可用：已装直接返回路径，没装就下载。 */
+/** 确保浏览器可用：Playwright 自带或系统 Chrome 有就直接用，都没有才下载。 */
 export async function ensureBrowser(onProgress: (pct: number) => void): Promise<string> {
   const exe = installedExecutablePath()
   if (exe) return exe
