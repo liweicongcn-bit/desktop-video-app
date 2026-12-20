@@ -44,6 +44,7 @@ export interface BrowserStatus {
 export type TaskStatus =
   | 'queued' // 排队中
   | 'generating' // 生成中
+  | 'needs-action' // 需要手动处理（验证码/掉线）：浏览器窗口已弹出来，等用户处理完点“继续”
   | 'completed' // 已完成
   | 'failed' // 失败
   | 'cancelled' // 已取消

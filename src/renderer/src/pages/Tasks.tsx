@@ -4,6 +4,7 @@ import type { Account, Task, TaskFailureReason, TaskStatus } from '../../../shar
 const STATUS_LABEL: Record<TaskStatus, string> = {
   queued: '排队中',
   generating: '生成中',
+  'needs-action': '需要处理',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消'
@@ -22,7 +23,7 @@ const REASON_LABEL: Record<TaskFailureReason, string> = {
 function statusClass(s: TaskStatus): string {
   if (s === 'completed') return 'badge ok'
   if (s === 'failed') return 'badge offline'
-  if (s === 'generating') return 'badge quota'
+  if (s === 'generating' || s === 'needs-action') return 'badge quota'
   return 'badge'
 }
 
@@ -87,7 +88,7 @@ export default function TasksPage(): React.JSX.Element {
       })
       if (res.ok) {
         setPrompt('')
-        setMessage('已提交，开始排队生成。生成时会打开一个浏览器窗口，掉线或验证码弹窗可以在窗口里手动处理。')
+        setMessage('已提交，开始排队生成。生成在后台进行，不会弹出浏览器窗口；如果豆包需要验证或掉线了，会弹窗口请你手动处理。')
         await refreshTasks()
       } else {
         setError(res.error ?? '提交失败')
@@ -113,6 +114,16 @@ export default function TasksPage(): React.JSX.Element {
     setBusyId(id)
     try {
       await window.api.tasks.retry(id)
+      await refreshTasks()
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const resume = async (id: string): Promise<void> => {
+    setBusyId(id)
+    try {
+      await window.api.tasks.resume(id)
       await refreshTasks()
     } finally {
       setBusyId(null)
@@ -220,6 +231,12 @@ export default function TasksPage(): React.JSX.Element {
             <p className="muted" style={{ margin: '4px 0' }}>
               {t.progress}
             </p>
+            {t.status === 'needs-action' && (
+              <div className="notice" style={{ margin: '8px 0' }}>
+                {t.progress}
+                （浏览器窗口已经弹出来了，在里面处理完再点“继续”。）
+              </div>
+            )}
             {t.status === 'failed' && (
               <p className="error" style={{ margin: '4px 0' }}>
                 {t.failureReason ? `${REASON_LABEL[t.failureReason]}：` : ''}
@@ -235,9 +252,19 @@ export default function TasksPage(): React.JSX.Element {
               </p>
             )}
             <div className="row" style={{ marginTop: 8 }}>
-              {(t.status === 'queued' || t.status === 'generating') && (
+              {(t.status === 'queued' || t.status === 'generating' || t.status === 'needs-action') && (
                 <button disabled={busyId === t.id} onClick={() => void cancel(t.id)}>
                   取消
+                </button>
+              )}
+              {t.status === 'needs-action' && (
+                <button
+                  className="primary"
+                  disabled={busyId === t.id}
+                  onClick={() => void resume(t.id)}
+                  title="已在浏览器窗口里处理完，继续生成"
+                >
+                  继续
                 </button>
               )}
               {(t.status === 'failed' || t.status === 'cancelled') && (

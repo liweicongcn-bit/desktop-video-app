@@ -2,9 +2,10 @@ import { app, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { chromium, type BrowserContext } from 'playwright'
+import { chromium, type BrowserContext, type Page } from 'playwright'
 import { loadAccounts, updateAccountStatus } from './accounts'
 import { ensureBrowser } from './browser'
+import { saveFailureEvidence } from './debugEvidence'
 import { getDriver } from './drivers'
 import type { DriverProgress, DriverSession } from './drivers/types'
 import { loadSettings } from './settings'
@@ -22,20 +23,37 @@ import type { Account, Task, TaskFailureReason, TaskInput } from '../shared/type
  * - 并发：同时最多 settings.concurrency 个浏览器（上限 2），且同一个账号
  *   同一时间只跑一个任务（共用一个浏览器配置目录，不能双开）。
  * - 间隔：两次生成开始之间至少隔 settings.intervalSec 秒，防风控。
- * - 取消：排队中的直接取消；生成中的关掉浏览器窗口，中断本次尝试。
+ * - 取消：排队中的直接取消；生成中的关掉浏览器窗口，中断本次尝试；
+ *   等待手动处理中的关掉弹出来的窗口、释放账号。
+ * - 生成默认无头跑（v0.1.4）：全程不弹浏览器窗口。只有验证码或掉线
+ *   需要人时，才停下自动流程、用同一个配置目录重开一个看得见的窗口，
+ *   任务标成 'needs-action'，等用户处理完点“继续”再从提交重新跑。
+ *   账号在等待期间被 park 住（别的任务不会抢它的配置目录），
+ *   点“继续”或取消时才释放。
  */
 
-const MAX_ATTEMPTS = 3 // 首次 + 自动重试 2 次
+const MAX_ATTEMPTS = 3 // 首次 + 自动重试 2 次，共 3 次尝试
 const GENERATION_TIMEOUT_MS = 25 * 60 * 1000 // 单条任务总时限 25 分钟
 const POLL_INTERVAL_MS = 10_000 // 每 10 秒查一次进度
 const LAUNCH_TIMEOUT_MS = 60_000 // 浏览器启动时限：超过就按失败处理，别把队列 slot 卡死
+const DOUBAO_CHAT_URL = 'https://www.doubao.com/chat/' // 需要人处理时弹出来的窗口打开的页面
 
 /** 值得自动重试的失败原因 */
 const RETRYABLE: TaskFailureReason[] = ['skill-not-engaged', 'timeout', 'unknown']
 
 type RunOutcome =
   | { ok: true }
-  | { ok: false; cancelled: boolean; reason: TaskFailureReason; error: string }
+  | {
+      ok: false
+      cancelled: boolean
+      reason: TaskFailureReason
+      error: string
+      /**
+       * 需要人处理：任务已标成 'needs-action'、窗口已弹（或已尝试弹），
+       * 不要重试、不要判失败、不要动账号状态，等用户点“继续”。
+       */
+      needsAction?: boolean
+    }
 
 let tasks: Task[] | null = null
 const listeners = new Set<(tasks: Task[]) => void>()
@@ -45,6 +63,10 @@ let running = 0
 const busyAccounts = new Set<string>()
 /** 生成中的任务 id → 运行句柄（取消用） */
 const activeRuns = new Map<string, { context: BrowserContext | null; cancelled: boolean }>()
+/** 等待手动处理的任务 id → 弹出来的有头浏览器窗口（点“继续”/取消时关掉） */
+const needsActionContexts = new Map<string, BrowserContext>()
+/** 被等待处理的任务占住的账号 id：窗口还开着，配置目录不能被别的任务抢 */
+const parkedAccounts = new Set<string>()
 /** 下一次生成最早开始时间（防风控间隔用） */
 let nextStartAt = 0
 /** 多账号轮流用的轮询下标 */
@@ -126,15 +148,36 @@ function setProgress(task: Task, progress: string): void {
   emit()
 }
 
-/** 启动时调用：把上次退出时还在生成的任务放回排队（不自动开浏览器） */
+/**
+ * 失败留证据（v0.1.4）：在关浏览器之前，把当时的页面（截图 + HTML）
+ * 存到 outputDir/debug/，url/title/证据路径写进任务日志。
+ * 只在任务即将失败 / 需要人处理的分支调；这里只负责存证据，
+ * 不改变失败原因、不重试、不动账号、不碰队列逻辑。
+ */
+async function captureEvidence(task: Task, page: Page | null): Promise<void> {
+  await saveFailureEvidence({
+    page,
+    outputDir: loadSettings().outputDir,
+    fileTag: task.id.slice(0, 8),
+    log: (m) => appendLog(task, m)
+  })
+  saveTasks()
+  emit()
+}
+
+/** 启动时调用：把上次退出时还在生成 / 等待手动处理的任务放回排队（不自动开浏览器） */
 export function initTasks(): void {
   const list = getTasks()
   let changed = false
   for (const t of list) {
-    if (t.status === 'generating') {
+    if (t.status === 'generating' || t.status === 'needs-action') {
+      const wasWaiting = t.status === 'needs-action'
       t.status = 'queued'
       t.progress = '排队中'
-      appendLog(t, '应用上次退出时任务中断，已回到排队')
+      appendLog(
+        t,
+        wasWaiting ? '应用上次退出时等待手动处理的任务已回到排队' : '应用上次退出时任务中断，已回到排队'
+      )
       changed = true
     }
   }
@@ -178,9 +221,25 @@ export function submitTask(
   return { ok: true, task: { ...task, log: [...task.log] } }
 }
 
-export function cancelTask(id: string): boolean {
+export async function cancelTask(id: string): Promise<boolean> {
   const task = getTasks().find((t) => t.id === id)
   if (!task) return false
+  if (task.status === 'needs-action') {
+    // 等待手动处理时取消：关掉弹出来的窗口、释放被 park 的账号
+    const ctx = needsActionContexts.get(id)
+    if (ctx) {
+      needsActionContexts.delete(id)
+      await ctx.close().catch(() => undefined)
+    }
+    if (task.accountId) parkedAccounts.delete(task.accountId)
+    task.status = 'cancelled'
+    task.progress = '已取消'
+    task.completedAt = Date.now()
+    appendLog(task, '已取消（等待手动处理时）')
+    saveTasks()
+    emit()
+    return true
+  }
   if (task.status === 'queued') {
     task.status = 'cancelled'
     task.progress = '已取消'
@@ -199,6 +258,35 @@ export function cancelTask(id: string): boolean {
     return true
   }
   return false
+}
+
+/**
+ * “继续”：用户已在弹出来的窗口里处理完（验证通过 / 重新登录），
+ * 关掉那个窗口、释放账号，任务从提交重新跑一遍（不从中间断点续）。
+ * 只对 'needs-action' 的任务有效。
+ */
+export async function resumeTask(id: string): Promise<boolean> {
+  const task = getTasks().find((t) => t.id === id)
+  if (!task || task.status !== 'needs-action') return false
+  // 先关掉弹出来的窗口再排队：窗口还开着时配置目录被锁着，
+  // 新开的无头浏览器打不开（Chrome 单例锁），必须等关窗完成。
+  const ctx = needsActionContexts.get(id)
+  if (ctx) {
+    needsActionContexts.delete(id)
+    await ctx.close().catch(() => undefined)
+  }
+  if (task.accountId) parkedAccounts.delete(task.accountId)
+  task.status = 'queued'
+  task.progress = '排队中'
+  task.attempts = 0
+  task.error = undefined
+  task.failureReason = undefined
+  task.completedAt = undefined
+  appendLog(task, '已手动处理完，继续生成')
+  saveTasks()
+  emit()
+  kick()
+  return true
 }
 
 export function retryTask(id: string): boolean {
@@ -250,15 +338,20 @@ export function kick(): void {
   }
 }
 
-/** 打开任务用的浏览器（看得见的窗口）。启动超过时限就报错，别无限等。 */
+/**
+ * 打开任务用的浏览器。默认无头跑（v0.1.4：生成全程不弹窗口）；
+ * 需要人处理时才由 escalateToHeaded() 以 headless: false 重开。
+ * 启动超过时限就报错，别无限等。
+ */
 export async function launchBrowserContext(
   profileDir: string,
   executablePath: string,
-  timeoutMs: number = LAUNCH_TIMEOUT_MS
+  timeoutMs: number = LAUNCH_TIMEOUT_MS,
+  headless: boolean = true
 ): Promise<BrowserContext> {
   let timedOut = false
   const launchPromise = chromium.launchPersistentContext(profileDir, {
-    headless: false,
+    headless,
     executablePath,
     viewport: { width: 1280, height: 860 }
   })
@@ -288,7 +381,9 @@ export async function launchBrowserContext(
 function pickAccount(exclude: Set<string>): Account | null {
   const accounts = loadAccounts()
     .filter((a) => a.platform === 'doubao' && a.status === 'ok')
-    .filter((a) => !busyAccounts.has(a.id) && !exclude.has(a.id))
+    .filter(
+      (a) => !busyAccounts.has(a.id) && !parkedAccounts.has(a.id) && !exclude.has(a.id)
+    )
     .sort((a, b) => a.createdAt - b.createdAt)
   if (accounts.length === 0) return null
   lastAccountIndex = (lastAccountIndex + 1) % accounts.length
@@ -399,6 +494,10 @@ async function runOne(task: Task): Promise<void> {
       finishCancelled(task)
       return
     }
+    if (!outcome.ok && outcome.needsAction) {
+      // 已弹窗口等用户处理：不重试、不判失败、不动账号状态
+      return
+    }
     lastError = outcome.error
     lastReason = outcome.reason
     if (outcome.reason === 'quota-exhausted') {
@@ -424,6 +523,73 @@ async function runOne(task: Task): Promise<void> {
     finishFailed(task, lastReason, lastError)
   }
   kick()
+}
+
+/**
+ * 需要人处理时：关掉无头浏览器，用同一个配置目录重开一个看得见的窗口，
+ * 打开豆包聊天页并带到前台，任务标成 'needs-action' 等用户点“继续”。
+ * run.context 会被置空，防止 runWithAccount 的 finally 把刚弹出来的窗口关掉。
+ * 有头窗口打不开也不判失败：任务留在 'needs-action'，用户点“继续”重试。
+ */
+async function escalateToHeaded(
+  task: Task,
+  account: Account,
+  executablePath: string,
+  run: { context: BrowserContext | null; cancelled: boolean },
+  reason: 'captcha' | 'offline'
+): Promise<void> {
+  const headless = run.context
+  // 先留证据：关掉无头浏览器之前，把当时的页面存下来（验证码长什么样、
+  // 是不是掉线了，靠这份证据才看得出来；不然只剩一句“需要手动处理”）
+  await captureEvidence(task, headless?.pages()[0] ?? null)
+  run.context = null
+  await headless?.close().catch(() => undefined)
+
+  let headed: BrowserContext | null = null
+  try {
+    headed = await launchBrowserContext(
+      account.profileDir,
+      executablePath,
+      LAUNCH_TIMEOUT_MS,
+      false
+    )
+    const page = headed.pages()[0] ?? (await headed.newPage())
+    await page
+      .goto(DOUBAO_CHAT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 })
+      .catch(() => undefined)
+    // v0.1.3 的教训：窗口开了但没带到前台，用户一次都没看到。
+    // 这里一定要把页面带到前台，否则又藏在软件窗口后面。
+    await page.bringToFront().catch(() => undefined)
+  } catch (e) {
+    await headed?.close().catch(() => undefined)
+    const why = (errMsg(e).split('\n')[0] ?? '').slice(0, 200)
+    task.status = 'needs-action'
+    task.progress =
+      reason === 'captcha'
+        ? `豆包弹了验证，但浏览器窗口打不开（${why}），请点“继续”重试`
+        : `豆包掉线了，但浏览器窗口打不开（${why}），请点“继续”重试`
+    appendLog(task, `需要手动处理，但弹不出浏览器窗口：${errMsg(e)}`)
+    saveTasks()
+    emit()
+    return
+  }
+
+  // 窗口还开着，配置目录被锁着：这个账号先 park 住，别的任务不要抢
+  needsActionContexts.set(task.id, headed)
+  parkedAccounts.add(account.id)
+  task.status = 'needs-action'
+  task.progress =
+    reason === 'captcha'
+      ? '豆包弹了验证：已打开浏览器窗口，请在窗口里完成验证，然后点“继续”'
+      : '豆包掉线了：已打开浏览器窗口，请在窗口里重新登录，然后点“继续”'
+  appendLog(
+    task,
+    reason === 'captcha'
+      ? '检测到验证，已弹出浏览器窗口等手动处理'
+      : '登录态掉了，已弹出浏览器窗口等重新登录'
+  )
+  saveTasks()
+  emit()
 }
 
 /** 用一个账号跑一次提交 + 轮询 + 下载；返回成功 / 失败 / 取消 */
@@ -464,7 +630,15 @@ async function runWithAccount(task: Task, account: Account): Promise<RunOutcome>
       })
     } catch (e) {
       const m = errMsg(e)
-      if (m.includes('OFFLINE')) return { ok: false, cancelled: false, reason: 'offline', error: m }
+      if (m.includes('OFFLINE')) {
+        // 提交时就掉了：弹窗口让用户重新登录，等点“继续”（不是失败，不重试）
+        // 证据在 escalateToHeaded 里关无头浏览器之前留，不在这里重复留
+        await escalateToHeaded(task, account, executablePath, run, 'offline')
+        return { ok: false, cancelled: false, reason: 'offline', error: m, needsAction: true }
+      }
+      // 提交失败先留证据：页面当时是什么样（验证弹窗？掉线？结构变了？）
+      // 证据里有截图和 HTML，下次改选择器不用再猜
+      await captureEvidence(task, page)
       if (m.includes('QUOTA_EXHAUSTED')) {
         return { ok: false, cancelled: false, reason: 'quota-exhausted', error: m }
       }
@@ -479,14 +653,28 @@ async function runWithAccount(task: Task, account: Account): Promise<RunOutcome>
       try {
         res = await driver.poll(session)
       } catch (e) {
+        await captureEvidence(task, page)
         return { ok: false, cancelled: run.cancelled, reason: 'unknown', error: errMsg(e) }
       }
       setProgress(task, res.detail)
+      if (res.status === 'needs-human') {
+        // 验证码 / 掉线：停下自动流程，弹窗口给用户处理，不要空转到 25 分钟超时
+        const reason = res.humanReason ?? 'captcha'
+        await escalateToHeaded(task, account, executablePath, run, reason)
+        return {
+          ok: false,
+          cancelled: false,
+          reason,
+          error: res.detail,
+          needsAction: true
+        }
+      }
       if (res.status === 'completed' && res.videoUrl) {
         videoUrl = res.videoUrl
         break
       }
       if (res.status === 'failed') {
+        await captureEvidence(task, page)
         return {
           ok: false,
           cancelled: false,
@@ -498,6 +686,7 @@ async function runWithAccount(task: Task, account: Account): Promise<RunOutcome>
     }
     if (run.cancelled) return { ok: false, cancelled: true, reason: 'unknown', error: '已取消' }
     if (!videoUrl) {
+      await captureEvidence(task, page)
       return { ok: false, cancelled: false, reason: 'timeout', error: '生成超时（25 分钟未完成）' }
     }
 

@@ -38,7 +38,7 @@ export interface DriverSession {
   log: (message: string) => void
 }
 
-export type DriverStatus = 'generating' | 'completed' | 'failed'
+export type DriverStatus = 'generating' | 'completed' | 'failed' | 'needs-human'
 
 export interface DriverProgress {
   status: DriverStatus
@@ -48,6 +48,13 @@ export interface DriverProgress {
   videoUrl?: string
   failureReason?: TaskFailureReason
   error?: string
+  /**
+   * status 是 'needs-human' 时才有：为什么需要人。
+   * 'captcha' 是验证码/风控弹窗，'offline' 是登录态掉了要重新登录。
+   * 队列收到后会停下自动流程、弹一个看得见的浏览器窗口给用户处理，
+   * 任务标成 'needs-action'，等用户点“继续”再从头跑。
+   */
+  humanReason?: 'captcha' | 'offline'
 }
 
 export interface GenerationDriver {
@@ -61,7 +68,11 @@ export interface GenerationDriver {
    */
   submit(session: DriverSession, input: VideoTaskInput): Promise<void>
 
-  /** 查一次进度。由队列每隔几秒调一次，直到 completed / failed。 */
+  /**
+   * 查一次进度。由队列每隔几秒调一次，直到 completed / failed / needs-human。
+   * needs-human 表示自动流程走不下去了（验证码或掉线），队列会停下、
+   * 弹窗口给用户手动处理，任务标成 'needs-action'。
+   */
   poll(session: DriverSession): Promise<DriverProgress>
 
   /** 把视频直链存到 destPath（http(s) 直链用会话 cookie 下载；blob: 在页内转存）。 */

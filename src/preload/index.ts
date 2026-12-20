@@ -55,6 +55,7 @@ const api = {
       ipcRenderer.invoke('task:submit', platform, input),
     list: (): Promise<Task[]> => ipcRenderer.invoke('task:list'),
     cancel: (id: string): Promise<boolean> => ipcRenderer.invoke('task:cancel', id),
+    resume: (id: string): Promise<boolean> => ipcRenderer.invoke('task:resume', id),
     retry: (id: string): Promise<boolean> => ipcRenderer.invoke('task:retry', id),
     kick: (): Promise<void> => ipcRenderer.invoke('task:kick'),
     reveal: (id: string): Promise<boolean> => ipcRenderer.invoke('task:reveal', id)

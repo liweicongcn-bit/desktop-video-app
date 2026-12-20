@@ -17,6 +17,7 @@ import {
   kick,
   listTasks,
   onTasksChanged,
+  resumeTask,
   retryTask,
   revealTaskOutput,
   submitTask
@@ -124,7 +125,8 @@ function registerIpc(): void {
     submitTask(platform, input)
   )
   ipcMain.handle('task:list', () => listTasks())
-  ipcMain.handle('task:cancel', (_e, id: string) => cancelTask(id))
+  ipcMain.handle('task:cancel', async (_e, id: string) => cancelTask(id))
+  ipcMain.handle('task:resume', async (_e, id: string) => resumeTask(id))
   ipcMain.handle('task:retry', (_e, id: string) => retryTask(id))
   ipcMain.handle('task:kick', () => kick())
   ipcMain.handle('task:reveal', (_e, id: string) => revealTaskOutput(id))
