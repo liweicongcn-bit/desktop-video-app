@@ -339,15 +339,18 @@ export function kick(): void {
 }
 
 /**
- * 打开任务用的浏览器。默认无头跑（v0.1.4：生成全程不弹窗口）；
- * 需要人处理时才由 escalateToHeaded() 以 headless: false 重开。
+ * 打开任务用的浏览器。v0.1.6 诊断改动：默认改回有窗口（headless: false）。
+ * v0.1.5 默认无头后，豆包 3 次都跳地区封禁页（doubao-region-ban），
+ * 而 v0.1.3 有窗口时页面能正常打开——先改回有窗口验证是不是无头
+ * 被豆包的安全系统认出来了；证实之后，窗口怎么藏再想办法。
+ * 需要人处理时仍由 escalateToHeaded() 以 headless: false 重开。
  * 启动超过时限就报错，别无限等。
  */
 export async function launchBrowserContext(
   profileDir: string,
   executablePath: string,
   timeoutMs: number = LAUNCH_TIMEOUT_MS,
-  headless: boolean = true
+  headless: boolean = false
 ): Promise<BrowserContext> {
   let timedOut = false
   const launchPromise = chromium.launchPersistentContext(profileDir, {
