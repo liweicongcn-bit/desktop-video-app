@@ -31,7 +31,11 @@ mac:
   # 并在下面加 identity 配置；公证用 electron-builder 的 notarize 选项。
 
 # 自动更新走 GitHub Releases。仓库地址是占位，等仓库建好后把 owner 改成你的 GitHub 用户名。
+# releaseType 必须写 release：electron-builder 默认是 draft（草稿），
+# 如果 GitHub 上已经有一个正式发布的同名 Release，它会认为类型不兼容，
+# 静默跳过上传、任务还显示成功——v0.1.0 就是这么丢了安装包的。
 publish:
   provider: github
   owner: liweicongcn-bit
   repo: desktop-video-app
+  releaseType: release
