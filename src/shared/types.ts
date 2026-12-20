@@ -40,6 +40,59 @@ export interface BrowserStatus {
   error?: string
 }
 
+/** 生成任务的状态 */
+export type TaskStatus =
+  | 'queued' // 排队中
+  | 'generating' // 生成中
+  | 'completed' // 已完成
+  | 'failed' // 失败
+  | 'cancelled' // 已取消
+
+/** 生成失败的原因分类（驱动按豆包页面的实际回复判断，见驱动注释） */
+export type TaskFailureReason =
+  | 'skill-not-engaged' // 技能没接通：豆包回“没有直接调用视频生成的能力”之类
+  | 'content-rejected' // 内容审核拒绝：提示词过不了审核
+  | 'quota-exhausted' // 额度用完
+  | 'timeout' // 超时（25 分钟没出片）
+  | 'offline' // 掉线：登录态丢了，需重新登录
+  | 'captcha' // 验证码/风控弹窗，需手动处理
+  | 'unknown' // 其他原因
+
+/** 提交生成时填的内容 */
+export interface TaskInput {
+  prompt: string
+  /** 模型 id，如 'doubao-seedance-mini' */
+  model: string
+  durationSec: number
+  ratio: string
+}
+
+export interface Task extends TaskInput {
+  id: string
+  platform: PlatformId
+  status: TaskStatus
+  /** 人类可读的进度，如“豆包正在生成（第 3 分钟）” */
+  progress: string
+  /** 实际用的账号 id */
+  accountId?: string
+  /** 实际用的账号名（列表展示用，账号删了也能看） */
+  accountName?: string
+  /** 完成时视频的本地保存路径 */
+  outputPath?: string
+  /** 失败时的错误说明 */
+  error?: string
+  failureReason?: TaskFailureReason
+  /** 已尝试次数（含本次） */
+  attempts: number
+  /** 最多尝试次数：首次 + 自动重试 2 次 = 3 */
+  maxAttempts: number
+  /** 任务日志（带时间，最近 100 条） */
+  log: string[]
+  createdAt: number
+  updatedAt: number
+  completedAt?: number
+}
+
 export interface UpdateStatus {
   state: 'idle' | 'checking' | 'available' | 'up-to-date' | 'error' | 'downloaded'
   version?: string

@@ -1,0 +1,414 @@
+import fs from 'node:fs'
+import type { Page } from 'playwright'
+import type { TaskFailureReason } from '../../shared/types'
+import type {
+  DriverProgress,
+  DriverSession,
+  GenerationDriver,
+  VideoTaskInput
+} from './types'
+
+/**
+ * 豆包驱动（阶段 B）。
+ *
+ * 走浏览器自动化，在用户已登录的账号配置目录上开一个看得见的浏览器窗口
+ * （headless: false，掉线/验证码弹窗用户可以直接在窗口里手动处理），
+ * 打开 doubao.com，用“视频生成”技能生成。
+ *
+ * 关键经验（来自服务器 dola-pool 的豆包 work 模式连环修，
+ * 详见 ~/memory/topics/museapi-video-generation-failures.md 豆包那节）：
+ * - 必须走视频技能：普通对话助手经常不接视频技能，只回“没有直接调用
+ *   视频生成的能力”。所以提交前先在页面上点“视频生成”技能；点不到时
+ *   也继续发（服务端路由可能仍会接通），但 poll() 里一旦看到技能没接通
+ *   的回复就按 'skill-not-engaged' 失败，由队列换会话重试。
+ * - 确认死锁：豆包经常先回一段确认话（尤其涉及付费额度时），等用户说
+ *   “确认生成”才真正开始。用户在软件里点提交时已经确认过一次了，
+ *   所以这里检测到确认请求就自动回“确认，按上面的要求直接开始生成视频”，
+ *   最多 2 次；2 次后还在确认就按失败处理。
+ * - 内容审核：提示词含违规描述时豆包会明确拒绝，这是 'content-rejected'，
+ *   重试也没用，队列不会重试。
+ * - 不要只看界面文案说“正在生成”就当成功：必须等到页面上出现真正的
+ *   <video> 元素或 mp4 直链，才算完成；25 分钟没出片按超时失败。
+ * - 参考图：阶段 B 暂不支持（界面上的参考图入口还是禁用的），所以没有
+ *   “要求重传图”那一档问题；以后接参考图时再补重传分支。
+ *
+ * 选择器说明（2026-12-20 实测 doubao.com/chat 静态页）：
+ * - 技能列表里确实有 "视频生成"（skillType 17，skillKey video_generation，
+ *   描述“自由运镜，图片文字一键成片”），所以优先按这个文案点技能。
+ * - 输入框是客户端渲染的，静态页里没有 textarea；这里用多个候选选择器
+ *   按顺序试（textarea → contenteditable），哪个可见用哪个。
+ * - 登录后的页面结构会变，所有选择器都是“候选 + 兜底”，单个失效不致命；
+ *   真正的验证要等用户在他自己 Mac 上跑一条真生成。
+ */
+
+const DOUBAO_CHAT_URL = 'https://www.doubao.com/chat/'
+/** 单条任务总时限：25 分钟（和服务器平台一致） */
+const GENERATION_TIMEOUT_MS = 25 * 60 * 1000
+/** 确认请求的自动回复（和服务器 dola-pool 的修法同一句话） */
+const CONFIRM_REPLY = '确认，按上面的要求直接开始生成视频'
+const MAX_CONFIRM_REPLIES = 2
+
+/** 豆包助手回复里的信号（按服务端真实回复措辞归纳）。导出供测试用。 */
+export const DOUBAO_SIGNALS = {
+  // 技能没接通
+  skillNotEngaged:
+    /没有.*调用视频生成|无法.*直接生成视频|不支持.*生成视频|没有直接调用|不能直接生成视频|暂不支持视频生成|没有办法直接生成视频/,
+  // 内容审核拒绝
+  contentRejected:
+    /内容.*(不合适|违规|不合规)|违反.*规范|低俗|不能按照.*(提示词|要求).*生成|请更换.*(提示词|内容)|涉及.*违规|剧情设定不合适/,
+  // 额度用完
+  quotaExhausted:
+    /额度.*(不足|用完|耗尽)|免费额度.*用完|余额不足|需要.*(充值|购买|开通会员)|付费额度.*不足|可用额度.*不足/,
+  // 要求确认才开始生成
+  confirmRequest:
+    /确认.*生成|是否确认|请确认|需要.*确认|确认一下|本次.*消耗.*额度|预估消耗/,
+  // 验证码 / 风控弹窗
+  captcha: /验证|滑块|验证码|安全验证|请完成验证|人机验证/,
+  // 正在生成中的提示
+  generating: /正在(生成|渲染|制作)|生成中|渲染中|已生成\s*\d+%|正在为您生成/
+}
+
+interface DoubaoState {
+  startedAt: number
+  confirmReplies: number
+  /** 提交后页面文本的基线长度，用来取“最新回复” */
+  baselineTextLength: number
+  /** 上一次 poll 看到的进度文案（变了才记日志，避免刷屏） */
+  lastDetail: string
+}
+
+export class DoubaoDriver implements GenerationDriver {
+  readonly platform = 'doubao' as const
+
+  /** 每个会话一份状态（提交时间、确认次数），会话关掉就自动释放 */
+  private readonly states = new WeakMap<DriverSession, DoubaoState>()
+
+  private state(session: DriverSession): DoubaoState {
+    let s = this.states.get(session)
+    if (!s) {
+      s = { startedAt: Date.now(), confirmReplies: 0, baselineTextLength: 0, lastDetail: '' }
+      this.states.set(session, s)
+    }
+    return s
+  }
+
+  async checkLogin(session: DriverSession): Promise<boolean> {
+    try {
+      const cookies = await session.context.cookies('https://www.doubao.com')
+      const hasSession = cookies.some(
+        (c) => (c.name === 'sessionid' || c.name === 'passport_csrf_token') && c.value.length > 0
+      )
+      if (!hasSession) return false
+      // 有 session cookie 还不够：页面上如果还挂着“登录”按钮，说明态已掉
+      const loginBtn = session.page.locator('button:has-text("登录"), a:has-text("登录")').first()
+      const loginVisible = await loginBtn.isVisible().catch(() => false)
+      return !loginVisible
+    } catch {
+      return false
+    }
+  }
+
+  async submit(session: DriverSession, input: VideoTaskInput): Promise<void> {
+    const { page } = session
+    const st = this.state(session)
+    st.startedAt = Date.now()
+
+    if (!page.url().startsWith('https://www.doubao.com/chat')) {
+      await page.goto(DOUBAO_CHAT_URL, { waitUntil: 'domcontentloaded', timeout: 60000 })
+    }
+    await page.waitForTimeout(2000)
+
+    // 1) 先确认还登录着：掉了就报 OFFLINE，队列会把账号标掉线、不重试
+    const loggedIn = await this.checkLogin(session)
+    if (!loggedIn) {
+      throw new Error('OFFLINE: 豆包登录态丢了，请在账号页重新登录')
+    }
+
+    // 2) 选“视频生成”技能（点不到也不致命，继续发，靠 poll 识别接没接通）
+    await this.trySelectVideoSkill(session)
+
+    // 3) 组提示词：免费优先 + 指定模型只说一句“首选”
+    const prompt = buildDoubaoPrompt(input)
+    session.log(`提交提示词（${input.durationSec} 秒、${input.ratio}、${modelLabel(input.model)}）`)
+
+    // 4) 填输入框并发出去
+    await this.sendMessage(session, prompt)
+    st.baselineTextLength = await this.pageTextLength(page)
+    session.log('已发送，等豆包回复…')
+  }
+
+  async poll(session: DriverSession): Promise<DriverProgress> {
+    const { page } = session
+    const st = this.state(session)
+
+    if (page.isClosed()) {
+      return { status: 'failed', detail: '浏览器窗口被关掉了', failureReason: 'unknown', error: '页面已关闭' }
+    }
+
+    // 1) 先看有没有出片：页面上出现真正的 <video> 或 mp4 链接才算完成
+    const videoUrl = await this.findVideoUrl(page)
+    if (videoUrl) {
+      return { status: 'completed', detail: '视频已生成，正在保存…', videoUrl }
+    }
+
+    // 2) 登录态中途掉了
+    const loggedIn = await this.checkLogin(session).catch(() => false)
+    if (!loggedIn) {
+      return {
+        status: 'failed',
+        detail: '生成中掉线了，请重新登录后再试',
+        failureReason: 'offline',
+        error: 'OFFLINE: 登录态丢失'
+      }
+    }
+
+    const latest = await this.latestAssistantText(page, st.baselineTextLength)
+
+    // 3) 按回复分类失败原因（顺序重要：先判明确拒绝，再判确认）
+    if (DOUBAO_SIGNALS.contentRejected.test(latest)) {
+      return {
+        status: 'failed',
+        detail: '豆包拒绝了这条提示词（内容审核），换个干净的提示词再试',
+        failureReason: 'content-rejected',
+        error: `豆包回复：${truncate(latest, 200)}`
+      }
+    }
+    if (DOUBAO_SIGNALS.quotaExhausted.test(latest)) {
+      return {
+        status: 'failed',
+        detail: '这个账号额度用完了，换下一个账号试',
+        failureReason: 'quota-exhausted',
+        error: 'QUOTA_EXHAUSTED'
+      }
+    }
+    if (DOUBAO_SIGNALS.skillNotEngaged.test(latest)) {
+      return {
+        status: 'failed',
+        detail: '豆包这次没接通视频技能，重试会换个会话再试一次',
+        failureReason: 'skill-not-engaged',
+        error: `豆包回复：${truncate(latest, 200)}`
+      }
+    }
+
+    // 4) 确认请求：自动回确认（最多 2 次，用户在软件里点提交时已确认过一次）
+    if (DOUBAO_SIGNALS.confirmRequest.test(latest)) {
+      if (st.confirmReplies < MAX_CONFIRM_REPLIES) {
+        st.confirmReplies += 1
+        session.log(`豆包在等确认，第 ${st.confirmReplies} 次自动回复确认`)
+        await this.sendMessage(session, CONFIRM_REPLY).catch((e: unknown) => {
+          session.log(`自动回复确认失败：${e instanceof Error ? e.message : String(e)}`)
+        })
+        return { status: 'generating', detail: '已回复确认，等豆包开始生成…' }
+      }
+      return {
+        status: 'failed',
+        detail: '确认了两次豆包还是没开始生成',
+        failureReason: 'unknown',
+        error: '多次确认后仍未开始生成'
+      }
+    }
+
+    // 5) 验证码 / 风控：窗口是看得见的，等用户在窗口里手动处理完再继续
+    if (DOUBAO_SIGNALS.captcha.test(latest)) {
+      return { status: 'generating', detail: '检测到验证弹窗，请在浏览器窗口里手动完成验证' }
+    }
+
+    // 6) 超时
+    const elapsedMin = Math.floor((Date.now() - st.startedAt) / 60000)
+    if (Date.now() - st.startedAt > GENERATION_TIMEOUT_MS) {
+      return {
+        status: 'failed',
+        detail: '25 分钟还没出片，按超时失败',
+        failureReason: 'timeout',
+        error: '生成超时（25 分钟未完成）'
+      }
+    }
+
+    // 7) 还在生成中
+    const detail = DOUBAO_SIGNALS.generating.test(latest)
+      ? `豆包正在生成（第 ${elapsedMin + 1} 分钟）`
+      : `等待豆包回复（第 ${elapsedMin + 1} 分钟）`
+    if (detail !== st.lastDetail) {
+      st.lastDetail = detail
+      session.log(detail)
+    }
+    return { status: 'generating', detail }
+  }
+
+  async download(session: DriverSession, videoUrl: string, destPath: string): Promise<void> {
+    if (videoUrl.startsWith('blob:')) {
+      // blob: 直链只能在页内取：用页面的 fetch 读成 base64 再落盘
+      const base64 = await session.page.evaluate(async (src) => {
+        const res = await fetch(src)
+        if (!res.ok) throw new Error(`读视频流失败：HTTP ${res.status}`)
+        const buf = await res.arrayBuffer()
+        const bytes = new Uint8Array(buf)
+        let bin = ''
+        const CHUNK = 0x8000
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+        }
+        return btoa(bin)
+      }, videoUrl)
+      fs.writeFileSync(destPath, Buffer.from(base64, 'base64'))
+      return
+    }
+    if (videoUrl.startsWith('http://') || videoUrl.startsWith('https://')) {
+      // 用同一个浏览器会话的请求上下文下载，登录 cookie 会自动带上
+      const res = await session.context.request.get(videoUrl, { timeout: 120000 })
+      if (!res.ok()) throw new Error(`下载视频失败：HTTP ${res.status()}`)
+      fs.writeFileSync(destPath, await res.body())
+      return
+    }
+    throw new Error(`不支持的视频地址：${videoUrl.slice(0, 60)}`)
+  }
+
+  /**
+   * 点“视频生成”技能。豆包页面结构会变，这里按文案找、可点就点，
+   * 点不到只记日志不报错——服务端路由可能仍会接通，接没接通由 poll() 判定。
+   */
+  private async trySelectVideoSkill(session: DriverSession): Promise<void> {
+    const { page } = session
+    const skillBtn = page.locator('text=视频生成').first()
+    try {
+      if (await skillBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+        await skillBtn.click({ timeout: 5000 })
+        session.log('已点“视频生成”技能')
+        await page.waitForTimeout(1000)
+        return
+      }
+    } catch {
+      // 继续往下试别的入口
+    }
+    // 技能可能收在“技能”菜单里，先点开菜单再找
+    try {
+      const menuBtn = page.locator('button:has-text("技能"), [aria-label*="技能"]').first()
+      if (await menuBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await menuBtn.click({ timeout: 3000 })
+        await page.waitForTimeout(1000)
+        if (await skillBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+          await skillBtn.click({ timeout: 5000 })
+          session.log('已在技能菜单里点“视频生成”')
+          return
+        }
+      }
+    } catch {
+      // 点不到就记日志继续
+    }
+    session.log('没找到“视频生成”技能按钮，直接发提示词（服务端路由可能仍会接通）')
+  }
+
+  /** 填输入框并发出去（textarea 与 contenteditable 两种形态都试） */
+  private async sendMessage(session: DriverSession, text: string): Promise<void> {
+    const { page } = session
+    const textarea = page.locator('textarea:visible').first()
+    if (await textarea.isVisible({ timeout: 10000 }).catch(() => false)) {
+      await textarea.click({ timeout: 5000 })
+      await textarea.fill(text)
+    } else {
+      const editable = page.locator('[contenteditable="true"]:visible').first()
+      if (await editable.isVisible({ timeout: 10000 }).catch(() => false)) {
+        await editable.click({ timeout: 5000 })
+        await page.keyboard.type(text, { delay: 5 })
+      } else {
+        throw new Error('找不到豆包的输入框（页面结构可能变了）')
+      }
+    }
+    // 点发送按钮，点不到就按 Enter
+    const sendBtn = page
+      .locator('button:has-text("发送"), button[aria-label*="发送"], button[type="submit"]:visible')
+      .first()
+    if (await sendBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await sendBtn.click({ timeout: 5000 })
+    } else {
+      await page.keyboard.press('Enter')
+    }
+    await page.waitForTimeout(1500)
+  }
+
+  /** 页面上找视频：优先 <video> 的直链，其次 mp4 链接 */
+  private async findVideoUrl(page: Page): Promise<string | null> {
+    try {
+      const videos = page.locator('video')
+      const count = await videos.count()
+      for (let i = count - 1; i >= 0; i -= 1) {
+        const src = await videos
+          .nth(i)
+          .evaluate((el) => {
+            // 主进程 tsconfig 没有 DOM 库，元素类型用结构类型取，不直接写 HTMLVideoElement
+            const v = el as unknown as { currentSrc?: string; src?: string }
+            return v.currentSrc || v.src || ''
+          })
+          .catch(() => '')
+        if (src && (src.startsWith('http') || src.startsWith('blob:'))) return src
+      }
+      const link = page.locator('a[href$=".mp4"], a[href*=".mp4"]').last()
+      if ((await link.count()) > 0) {
+        const href = await link.getAttribute('href').catch(() => null)
+        if (href && href.startsWith('http')) return href
+      }
+    } catch {
+      // 找不到就当没出片
+    }
+    return null
+  }
+
+  /** 取“提交之后新增的页面文本”里最后一段，当作最近的助手回复 */
+  private async latestAssistantText(page: Page, baselineLength: number): Promise<string> {
+    try {
+      // 注意：主进程 tsconfig 没有 DOM 库，这里的 document 要用 globalThis 取，
+      // 回调是在浏览器里跑的，运行时 document 是存在的。
+      const text = await page.evaluate(() => {
+        const doc = (
+          globalThis as unknown as { document: { body: { innerText: string } } }
+        ).document
+        return doc.body.innerText || ''
+      })
+      const fresh = baselineLength > 0 ? text.slice(baselineLength) : text
+      // 取最后一段非空的长文本（去掉输入框占位、侧边栏等噪音）
+      const chunks = fresh
+        .split(/\n{2,}/)
+        .map((c) => c.trim())
+        .filter((c) => c.length > 4)
+      return chunks.length > 0 ? (chunks[chunks.length - 1] ?? '') : ''
+    } catch {
+      return ''
+    }
+  }
+
+  private async pageTextLength(page: Page): Promise<number> {
+    try {
+      const text = await page.evaluate(() => {
+        const doc = (
+          globalThis as unknown as { document: { body: { innerText: string } } }
+        ).document
+        return doc.body.innerText || ''
+      })
+      return text.length
+    } catch {
+      return 0
+    }
+  }
+}
+
+function modelLabel(model: string): string {
+  return model === 'doubao-seedance-standard' ? '豆包 Seedance 标准版' : '豆包 Seedance Mini'
+}
+
+/**
+ * 组装发给豆包的完整提示词。
+ * 服务端经验：指定模型时只加一句“首选 Seedance X”，不要写三段指示；
+ * 免费优先那句保留；时长与比例写进提示词，豆包按提示词执行。
+ */
+export function buildDoubaoPrompt(input: VideoTaskInput): string {
+  const modelHint =
+    input.model === 'doubao-seedance-standard' ? '首选 Seedance 2.0 标准版' : '首选 Seedance 2.0 Mini'
+  return (
+    `请优先使用免费模型/免费额度生成视频。${modelHint}。` +
+    `生成一个 ${input.durationSec} 秒、${input.ratio} 比例的视频：${input.prompt}`
+  )
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text
+}

@@ -4,6 +4,8 @@ import type {
   BrowserStatus,
   PlatformId,
   Settings,
+  Task,
+  TaskInput,
   UpdateStatus
 } from '../shared/types'
 
@@ -44,6 +46,23 @@ const api = {
   },
   updater: {
     check: (): Promise<UpdateStatus> => ipcRenderer.invoke('updater:check')
+  },
+  tasks: {
+    submit: (
+      platform: PlatformId,
+      input: TaskInput
+    ): Promise<{ ok: boolean; task?: Task; error?: string }> =>
+      ipcRenderer.invoke('task:submit', platform, input),
+    list: (): Promise<Task[]> => ipcRenderer.invoke('task:list'),
+    cancel: (id: string): Promise<boolean> => ipcRenderer.invoke('task:cancel', id),
+    retry: (id: string): Promise<boolean> => ipcRenderer.invoke('task:retry', id),
+    kick: (): Promise<void> => ipcRenderer.invoke('task:kick'),
+    reveal: (id: string): Promise<boolean> => ipcRenderer.invoke('task:reveal', id)
+  },
+  onTaskChanged: (cb: (tasks: Task[]) => void): (() => void) => {
+    const handler = (_: unknown, tasks: Task[]): void => cb(tasks)
+    ipcRenderer.on('task:changed', handler)
+    return () => ipcRenderer.removeListener('task:changed', handler)
   },
   onLoginEvent: (cb: (e: LoginEvent) => void): (() => void) => {
     const handler = (_: unknown, payload: LoginEvent): void => cb(payload)

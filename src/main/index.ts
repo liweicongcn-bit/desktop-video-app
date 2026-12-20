@@ -11,9 +11,19 @@ import {
 } from './accounts'
 import { getBrowserStatus, installChromium } from './browser'
 import { loadSettings, saveSettings } from './settings'
+import {
+  cancelTask,
+  initTasks,
+  kick,
+  listTasks,
+  onTasksChanged,
+  retryTask,
+  revealTaskOutput,
+  submitTask
+} from './tasks'
 import { checkForUpdates, checkForUpdatesOnStartup, setupUpdater } from './updater'
 import { PRODUCT_NAME } from '../shared/product'
-import type { PlatformId, Settings } from '../shared/types'
+import type { PlatformId, Settings, TaskInput } from '../shared/types'
 
 let mainWindow: BrowserWindow | null = null
 
@@ -110,11 +120,23 @@ function registerIpc(): void {
     }
   })
 
+  ipcMain.handle('task:submit', (_e, platform: PlatformId, input: TaskInput) =>
+    submitTask(platform, input)
+  )
+  ipcMain.handle('task:list', () => listTasks())
+  ipcMain.handle('task:cancel', (_e, id: string) => cancelTask(id))
+  ipcMain.handle('task:retry', (_e, id: string) => retryTask(id))
+  ipcMain.handle('task:kick', () => kick())
+  ipcMain.handle('task:reveal', (_e, id: string) => revealTaskOutput(id))
+
   ipcMain.handle('updater:check', () => checkForUpdates())
 }
 
 void app.whenReady().then(() => {
   registerIpc()
+  // 上次退出时还在生成的任务放回排队（不自动开浏览器，等用户重试/提交时再跑）
+  initTasks()
+  onTasksChanged((tasks) => sendToRenderer('task:changed', tasks))
   createWindow()
   setupUpdater((status) => sendToRenderer('updater:status', status))
   // 启动后自动查一次更新（打包版才真正跑，开发模式下是空操作）。
